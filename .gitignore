@@ -7,3 +7,5 @@ test2
 test3
 example
 *.tar.gz
+*.zip
+.claude/
