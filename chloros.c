@@ -67,58 +67,122 @@ static struct thread* running;
 static void schedule(void* _) {
     (void) _;
 
-    // FIXME: while there are still threads in the run queue, pop the next one
-    // and run it. Make sure to adjust 'running' before you switch to it. Once
-    // it context switches back to the scheduler by calling yield, you can
-    // either put it back in the run queue (if it is still runnable), or
-    // destroy it (if it exited).
-    //
-    // Hint: you can implement this how you like, but you might want to think
-    // about what happens when the scheduler first starts up. At that point
-    // 'running' might be the initial thread, which should first be put back on
-    // the run queue before the main scheduler loop begins.
-    assert(!"unimplemented");
+    // Whichever thread first switched into the scheduler is not on the run
+    // queue (thread_yield switches without enqueueing), so put it back before
+    // entering the loop. Every later entry into the scheduler resumes inside
+    // the loop below instead, where the same requeueing happens.
+    if (running != NULL && running != scheduler) {
+        runq_push_back(running);
+    }
+
+    while (runq_front != NULL) {
+        struct thread* t = runq_front;
+        runq_remove(t);
+
+        running = t;
+        ctxswitch(&scheduler->ctx, &t->ctx);
+
+        // 't' yielded back to us. Either it is still runnable and goes to the
+        // back of the queue, or it exited and we destroy it. Its stack can
+        // only be freed from here, since a thread cannot free the stack it is
+        // currently executing on.
+        if (t->state == STATE_EXITED) {
+            free(t->stack);
+            free(t);
+        } else {
+            runq_push_back(t);
+        }
+    }
+
+    // Unreachable: a thread only reaches the scheduler by yielding, and
+    // thread_yield only yields when the run queue is non-empty.
+    assert(!"scheduler ran out of threads");
 }
 
 // Creates a new thread that will execute fn(arg) when scheduled. Return the
 // allocated thread, or NULL on failure.
 static struct thread* thread_new(threadfn_t fn, void* arg) {
-    // FIXME: allocate a new thread. This should give the thread a stack and
-    // set up its context so that when you context switch to it, it will start
-    // executing fn(arg).
-    //
-    // Hint: set up the thread so that when it gets context switched for the
-    // first time, it will execute thread_start() with 'fn' at the top of the
-    // stack, and arg above 'fn'.
-    assert(!"unimplemented");
+    struct thread* t = calloc(1, sizeof(struct thread));
+    if (t == NULL) {
+        return NULL;
+    }
 
-    // You'll want to initialize the context's mxcsr and x87 registers to the
-    // following values:
-    // t->ctx.mxcsr = 0x1F80;
-    // t->ctx.x87 = 0x037F;
+    t->stack = malloc(STACK_SIZE);
+    if (t->stack == NULL) {
+        free(t);
+        return NULL;
+    }
+
+    t->id = ++next_id;
+    t->state = STATE_RUNNABLE;
+
+    // Forge the frame that thread_start expects, at the top of the stack:
+    //
+    //   top[-1]  (padding, see below)
+    //   top[-2]  arg              <- read by thread_start as 0x10(%rbp)
+    //   top[-3]  fn               <- read by thread_start as 0x8(%rbp)
+    //   top[-4]  &thread_start    <- popped by ctxswitch's 'ret'
+    //
+    // The padding slot exists for alignment. The ABI requires %rsp to be
+    // 16-byte aligned immediately before a call, so on entry to thread_start
+    // %rsp must be 8 (mod 16). ctxswitch's 'ret' pops one slot to get there,
+    // which makes ctx.rsp itself 16-byte aligned. Without the pad, ctx.rsp
+    // would land 8 bytes off and any SSE spill in a callee would fault.
+    uint64_t* top = (uint64_t*) (t->stack + STACK_SIZE);
+    top[-2] = (uint64_t) arg;
+    top[-3] = (uint64_t) fn;
+    top[-4] = (uint64_t) &thread_start;
+
+    t->ctx.rsp = (uint64_t) &top[-4];
+    assert(t->ctx.rsp % 16 == 0);
+
+    t->ctx.mxcsr = 0x1F80;
+    t->ctx.x87 = 0x037F;
+
+    return t;
 }
 
 // Initializes the threading library. This should create the scheduler (a
 // thread that executes schedule(NULL)), and register the caller as a thread.
 // Returns true on success and false on failure.
 bool thread_init(void) {
-    // FIXME: create the scheduler by allocating a new thread for it. You'll
-    // want to store the newly allocated scheduler in 'scheduler'.
-    assert(!"unimplemented");
+    // The scheduler is an ordinary thread that runs schedule(NULL); it needs
+    // its own stack so it can free the stacks of threads that exit.
+    scheduler = thread_new(&schedule, NULL);
+    if (scheduler == NULL) {
+        return false;
+    }
 
-    // FIXME: register the initial thread (the currently executing context) as
-    // a thread. It just needs a thread object but doesn't need a stack or any
-    // initial context as it is already running. Make sure to update 'running'
-    // since it is already running.
-    assert(!"unimplemented");
+    // The initial thread is already executing, so it needs no stack and no
+    // initial context: ctxswitch will fill its context in the first time it
+    // yields.
+    struct thread* initial = calloc(1, sizeof(struct thread));
+    if (initial == NULL) {
+        free(scheduler->stack);
+        free(scheduler);
+        scheduler = NULL;
+        return false;
+    }
+    initial->id = ++next_id;
+    initial->state = STATE_RUNNABLE;
+
+    running = initial;
+    return true;
 }
 
 // Spawn a new thread. This should create a new thread for executing fn(arg),
 // and switch to it immediately (push it on the front of the run queue, and
 // switch to the scheduler).
 bool thread_spawn(threadfn_t fn, void* arg) {
-    // FIXME
-    assert(!"unimplemented");
+    struct thread* t = thread_new(fn, arg);
+    if (t == NULL) {
+        return false;
+    }
+
+    // Front of the queue, so that yielding runs the new thread immediately.
+    runq_push_front(t);
+    thread_yield();
+    return true;
 }
 
 // Wait until there are no more other threads.
@@ -131,9 +195,18 @@ void thread_wait(void) {
 // there are other threads, this should yield to the scheduler.
 bool thread_yield(void) {
     assert(running != NULL);
-    // FIXME: if there are no threads in the run queue, return false. Otherwise
-    // switch to the scheduler so that we can run one of them.
-    assert(!"unimplemented");
+
+    if (runq_front == NULL) {
+        return false;
+    }
+
+    // Threads never switch to each other directly; every switch goes through
+    // the scheduler, which picks the next thread to run.
+    struct thread* self = running;
+    ctxswitch(&self->ctx, &scheduler->ctx);
+
+    // Back again, with 'running' pointing at us once more.
+    return true;
 }
 
 // The entrypoint for a new thread. This should call the requested function

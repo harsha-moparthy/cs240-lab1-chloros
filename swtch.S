@@ -11,15 +11,37 @@
 .globl ctxswitch
 .align 16
 ctxswitch:
-	// FIXME: currently this only saves rsp/mxcsr/x87 and loads mxcsr/x87. You
-	// should update this function so that it saves and reloads the entire
-	// execution context.
+	// Save the callee-saved registers of the outgoing context into 'old'
+	// (%rdi). The instruction pointer needs no slot: ctxswitch was reached by
+	// a call, so the outgoing thread's return address is already sitting on
+	// its own stack, and saving %rsp saves it along with the rest of the
+	// stack.
 	movq %rsp, 0x0(%rdi)
+	movq %r15, 0x8(%rdi)
+	movq %r14, 0x10(%rdi)
+	movq %r13, 0x18(%rdi)
+	movq %r12, 0x20(%rdi)
+	movq %rbx, 0x28(%rdi)
+	movq %rbp, 0x30(%rdi)
 	stmxcsr 0x38(%rdi)
 	fnstcw 0x3C(%rdi)
 
+	// Restore the incoming context from 'new' (%rsi). %rsp goes last so that
+	// the loads above still read from 'new' via %rsi, which is untouched.
 	ldmxcsr 0x38(%rsi)
 	fldcw 0x3C(%rsi)
+	movq 0x30(%rsi), %rbp
+	movq 0x28(%rsi), %rbx
+	movq 0x20(%rsi), %r12
+	movq 0x18(%rsi), %r13
+	movq 0x10(%rsi), %r14
+	movq 0x8(%rsi), %r15
+	movq 0x0(%rsi), %rsp
+
+	// Return onto the incoming thread's stack: this pops that thread's return
+	// address, which for a brand new thread is the &thread_start planted by
+	// thread_new.
+	ret
 
 
 // thread_start()
